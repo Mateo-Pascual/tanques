@@ -43,6 +43,7 @@ main{padding:16px;max-width:1280px;margin:0 auto}
 .card.st-warn{border-left-color:var(--warn)}
 .card.st-bad{border-left-color:var(--bad)}
 .card.st-off{border-left-color:var(--off)}
+.card.st-san{border-left-color:#8e6bd6}
 .card .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
 .card .tag{font-family:var(--mono);font-weight:700;font-size:16px}
 .card .style{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60%}
@@ -58,6 +59,8 @@ main{padding:16px;max-width:1280px;margin:0 auto}
 .badge.warn{color:var(--warn);border-color:#7c6320}
 .badge.bad{color:var(--bad);border-color:#7a3434}
 .badge.off{color:var(--dim)}
+.badge.san{color:#b79cf0;border-color:#5b4a8c}
+.btn.san{background:#4b3f73;border-color:#8e6bd6}
 
 /* ---------- ventana de detalle ---------- */
 .modal{position:fixed;inset:0;background:rgba(8,11,14,.72);display:none;align-items:flex-start;justify-content:center;overflow:auto;padding:20px 12px;z-index:20}
@@ -156,6 +159,9 @@ canvas{width:100%;height:230px;background:#161b21;border:1px solid var(--line);b
       </div>
       <div class="sec">
         <h3>Control</h3>
+        <label>Sanitización (válvula bloqueada)</label>
+        <button class="btn" id="btnSan" style="width:100%">Activar sanitización</button>
+        <div class="note" id="sanNote"></div>
         <label>Modo</label>
         <div class="seg" id="segModo"><button data-m="AUTO">Automático</button><button data-m="MANUAL">Manual</button></div>
         <label>Válvula (solo en manual)</label>
@@ -186,7 +192,7 @@ canvas{width:100%;height:230px;background:#161b21;border:1px solid var(--line);b
       </div>
       <div class="sec full">
         <button class="btn danger" id="delTank">Quitar tanque de la pantalla</button>
-        <span class="note">No borra datos de la placa ni de la SD.</span>
+        <span class="note">No toca la placa ni la SD. Si la placa está apagada, limpia también sus datos del broker.</span>
       </div>
     </div>
   </div>
@@ -219,7 +225,7 @@ let current = null;     // id abierto en detalle
 let listLoaded = false;
 
 function st(id){
-  return data[id] ||= {temp:null,sp:null,hy:null,rele:null,status:null,online:null,modo:null,seen:0,info:{},hist:null};
+  return data[id] ||= {temp:null,sp:null,hy:null,rele:null,status:null,online:null,modo:null,san:null,valv:null,seen:0,info:{},hist:null};
 }
 function toast(msg){const t=$("toast");t.textContent=msg;t.style.display="block";clearTimeout(toast.h);toast.h=setTimeout(()=>t.style.display="none",2600);}
 function fmt(n,d=1){return (n===null||n===undefined||isNaN(n))?"--":Number(n).toFixed(d);}
@@ -227,10 +233,23 @@ function fdate(iso){if(!iso)return "--";const m=/^(\d{4})-(\d\d)-(\d\d)$/.exec(i
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 
 /* ---------- estado derivado ---------- */
+function valvTxt(s,lv){
+  if(lv.k==="off") return "--";
+  switch(s.valv){
+    case "ABRIENDO": return "abriéndose…";
+    case "CERRANDO": return "cerrándose…";
+    case "ABIERTA":  return "abierta";
+    case "CERRADA":  return "cerrada";
+  }
+  return s.rele==="ON"?"abierta":"cerrada";
+}
 function level(id){
   const s=st(id);
-  const online = s.online==="online" && (Date.now()-s.seen)<CONFIG.OFFLINE_AFTER_MS;
+  // Con sensor fallado la placa deja de publicar temperatura, pero sigue online
+  const fresh = (Date.now()-s.seen)<CONFIG.OFFLINE_AFTER_MS;
+  const online = s.online==="online" && (fresh || s.status==="ERR");
   if(!online) return {k:"off",txt:"Sin conexión"};
+  if(s.san==="ON") return {k:"san",txt:(s.valv&&s.valv!=="CERRADA")?"Sanitización · cerrando…":"Sanitización"};
   if(s.status==="ERR") return {k:"bad",txt:"Falla de sensor"};
   const hy = s.hy ?? 0.5;
   if(s.temp!==null && s.sp!==null && s.temp > s.sp+hy+CONFIG.ALARM_DELTA) return {k:"warn",txt:"Temperatura alta"};
@@ -241,7 +260,7 @@ function level(id){
 function tankSvg(id){
   const s=st(id), lv=level(id);
   const open = s.rele==="ON" && lv.k!=="off";
-  const fill = lv.k==="off" ? "#39434e" : (s.temp!==null && s.sp!==null && s.temp>s.sp+(s.hy??.5)) ? "#7a6a3a" : "#2f6d8f";
+  const fill = lv.k==="off" ? "#39434e" : lv.k==="san" ? "#4b3f73" : (s.temp!==null && s.sp!==null && s.temp>s.sp+(s.hy??.5)) ? "#7a6a3a" : "#2f6d8f";
   const valve = open ? "#3ecf6e" : "#5b6773";
   return `<svg width="64" height="92" viewBox="0 0 64 92" aria-hidden="true">
     <path d="M10 8 h44 v58 q0 10 -22 14 q-22 -4 -22 -14 z" fill="#161b21" stroke="#5b6773" stroke-width="2"/>
@@ -268,7 +287,7 @@ function renderGrid(){
       <div class="body">${tankSvg(t.id)}
         <div class="read">
           <div class="pv">${lv.k==="off"?"--":fmt(s.temp)}<small> °C</small></div>
-          <div class="sp">SP <b>${fmt(s.sp)}</b> · Válvula <b>${s.rele==="ON"&&lv.k!=="off"?"abierta":"cerrada"}</b></div>
+          <div class="sp">SP <b>${fmt(s.sp)}</b> · Válvula <b>${valvTxt(s,lv)}</b></div>
           <span class="badge ${lv.k}">${lv.txt}</span>
         </div>
       </div></button>`;
@@ -296,12 +315,21 @@ function updateDetail(){
   $("dTemp").textContent=lv.k==="off"?"--":fmt(s.temp)+" °C";
   $("dSp").textContent=fmt(s.sp)+" °C";
   $("dHy").textContent=fmt(s.hy)+" °C";
-  $("dRele").textContent=s.rele==="ON"?"Abierta":s.rele==="OFF"?"Cerrada":"--";
+  $("dRele").textContent=(()=>{const t=valvTxt(s,lv);return t==="--"?t:t.charAt(0).toUpperCase()+t.slice(1);})();
   $("dStatus").textContent=s.status||"--";
   $("dSeen").textContent=s.seen?new Date(s.seen).toLocaleTimeString():"--";
   const modo=(lv.k==="off"?"":s.modo)||"";
-  $("segModo").querySelectorAll("button").forEach(b=>b.className=b.dataset.m===modo?"on-g":"");
-  const manual=modo==="MANUAL";
+  const san=s.san==="ON", offl=lv.k==="off";
+  const bs=$("btnSan");
+  bs.textContent=san?"Terminar sanitización":"Activar sanitización";
+  bs.className="btn "+(san?"san":"");
+  bs.disabled=offl;
+  const movingSan=san&&s.valv&&s.valv!=="CERRADA";
+  $("sanNote").textContent=san
+    ? (movingSan?"ESPERÁ: la válvula todavía se está cerrando. No saques el torpedo hasta que diga Cerrada.":"Válvula cerrada y bloqueada. Ningún comando puede abrirla.")
+    : (offl?"La placa debe estar en línea para activar el bloqueo.":"");
+  $("segModo").querySelectorAll("button").forEach(b=>{b.disabled=san||offl;b.className=(!san&&b.dataset.m===modo)?"on-g":"";});
+  const manual=modo==="MANUAL"&&!san;
   $("segRele").querySelectorAll("button").forEach(b=>{
     b.disabled=!manual;
     b.className=(s.rele===b.dataset.r)?(b.dataset.r==="ON"?"on-g":"on-r"):"";
@@ -324,14 +352,16 @@ function connect(user,pass){
   if(CONFIG.HOST.startsWith("PEGAR")){ $("lerr").textContent="Falta configurar HOST en el archivo index.html."; return; }
   if(client){client.end(true);client=null;}
   setConn("","Conectando…");
+  const cid="web_"+Math.random().toString(16).slice(2,10);
+  HB_TOPIC=`${CONFIG.BASE}/sistema/latido/${cid}`;
   client=mqtt.connect(`wss://${CONFIG.HOST}:${CONFIG.PORT}/mqtt`,{
     username:user,password:pass,
-    clientId:"web_"+Math.random().toString(16).slice(2,10),
+    clientId:cid,
     reconnectPeriod:4000,connectTimeout:10000,clean:true
   });
   let everConnected=false;
   client.on("connect",()=>{
-    everConnected=true;
+    everConnected=true;hbFails=0;downSince=0;
     sessionStorage.setItem("cred",JSON.stringify({user,pass}));
     $("login").style.display="none";
     setConn("ok","Conectado");
@@ -345,11 +375,16 @@ function connect(user,pass){
       client.end(true);client=null;setConn("bad","Desconectado");
     }
   });
-  client.on("message",onMsg);
+  client.on("message",(t,b,pk)=>onMsg(t,b,pk));
 }
 
-function onMsg(topic,buf){
+function onMsg(topic,buf,pkt){
   const msg=buf.toString();
+  if(topic===HB_TOPIC){hbOk=Date.now();return;}
+  if(topic.startsWith(CONFIG.BASE+"/sistema/")){
+    if(topic===CONFIG.BASE+"/sistema/recargar" && !(pkt&&pkt.retain)) safeReload("orden remota");
+    return;
+  }
   if(topic===CFG_TOPIC){
     try{list=JSON.parse(msg)||[];}catch{list=[];}
     listLoaded=true;renderGrid();return;
@@ -366,6 +401,8 @@ function onMsg(topic,buf){
     case "rele": s.rele=msg.trim().toUpperCase(); break;
     case "status": s.status=msg.trim().toUpperCase(); break;
     case "modo": s.modo=msg.trim().toUpperCase(); break;
+    case "sanitizacion": s.san=msg.trim().toUpperCase(); break;
+    case "valvula": s.valv=msg.trim().toUpperCase(); break;
     case "online": s.online=msg.trim().toLowerCase(); if(s.online==="online") s.seen=Date.now(); break;
     case "info": try{s.info=JSON.parse(msg)||{};}catch{} 
       if(current===id && document.activeElement && !$("detModal").contains(document.activeElement)){
@@ -394,7 +431,16 @@ $("addOk").onclick=()=>{
   $("addModal").classList.remove("open");
 };
 $("delTank").onclick=()=>{
-  if(!confirm("¿Quitar el tanque "+current+" de la pantalla?"))return;
+  const id=current, online=level(id).k!=="off";
+  const txt=online
+    ? "¿Quitar el tanque "+id+" de la pantalla?\n\nLa placa sigue en línea, así que sus datos en el broker no se tocan."
+    : "¿Quitar el tanque "+id+" de la pantalla?\n\nComo la placa no está en línea, también se borrarán sus datos guardados en el broker (estilo, lote, fecha, estados).";
+  if(!confirm(txt))return;
+  if(!online){
+    ["temperatura","setpoint","histeresis","rele","status","modo","online","sanitizacion","info"]
+      .forEach(f=>pub(T(id,f),"",true));
+    delete data[id];
+  }
   list=list.filter(t=>t.id!==current);
   saveList();$("detModal").classList.remove("open");current=null;renderGrid();
 };
@@ -404,6 +450,15 @@ $("sendSp").onclick=()=>{const v=parseFloat($("inSp").value);if(isNaN(v)){toast(
 $("sendHy").onclick=()=>{const v=parseFloat($("inHy").value);if(isNaN(v)||v<0){toast("Valor inválido");return;}if(pub(T(current,"set/histeresis"),v)){toast("Histéresis enviada");$("inHy").value="";}};
 $("segModo").onclick=e=>{const m=e.target.dataset.m;if(m&&pub(T(current,"set/modo"),m))toast("Modo "+m.toLowerCase()+" solicitado");};
 $("segRele").onclick=e=>{const r=e.target.dataset.r;if(r&&!e.target.disabled&&pub(T(current,"set/rele"),r))toast("Válvula: "+(r==="ON"?"abrir":"cerrar"));};
+$("btnSan").onclick=()=>{
+  const san=st(current).san==="ON";
+  if(san){
+    if(!confirm("¿Terminar la sanitización del tanque "+current+"?\n\nConfirmá que el torpedo está colocado y la línea de glicol en condiciones. La válvula seguirá cerrada: después elegí el modo que corresponda."))return;
+    if(pub(T(current,"set/sanitizacion"),"OFF"))toast("Enviado. Esperando confirmación de la placa…");
+  }else{
+    if(pub(T(current,"set/sanitizacion"),"ON"))toast("Enviado. Esperando confirmación de la placa…");
+  }
+};
 $("saveInfo").onclick=()=>{
   const info={estilo:$("inEstilo").value.trim()||"VACIO",lote:$("inLote").value.trim(),fecha:$("inFecha").value};
   if(pub(T(current,"info"),JSON.stringify(info),true)){st(current).info=info;toast("Datos guardados");renderGrid();}
@@ -491,6 +546,47 @@ $("outBtn").onclick=()=>{
   list=[];data={};renderGrid();
   $("p").value="";$("login").style.display="flex";setConn("","Desconectado");
 };
+
+/* ---------- supervisión de la propia página ---------- */
+let HB_TOPIC="", hbOk=0, hbFails=0, downSince=0;
+const START=Date.now();
+
+function safeReload(why){
+  const last=+sessionStorage.getItem("lastReload")||0;
+  if(Date.now()-last<60000) return;          // evita bucles de recarga
+  if(navigator.onLine===false) return;       // sin red no recargar: se perdería la página
+  fetch(location.pathname,{method:"HEAD",cache:"no-store"})
+    .then(r=>{ if(r.ok){ sessionStorage.setItem("lastReload",String(Date.now())); location.reload(); } })
+    .catch(()=>{});
+}
+
+// Prueba de punta a punta: la página se manda un mensaje por el broker y espera recibirlo
+function hbCheck(){
+  if(!client) return;
+  if(!client.connected){
+    if(!downSince) downSince=Date.now();
+    if(Date.now()-downSince>5*60000) safeReload("sin conexión prolongada");
+    return;
+  }
+  downSince=0;
+  const sent=Date.now();
+  try{ client.publish(HB_TOPIC,String(sent),{qos:0,retain:false}); }catch{}
+  setTimeout(()=>{
+    if(!client||!client.connected) return;
+    if(hbOk>=sent){ if(hbFails) setConn("ok","Conectado"); hbFails=0; return; }
+    hbFails++;
+    setConn("","Verificando…");
+    if(hbFails>=3) safeReload("sin señal de vida");
+    else client.reconnect();
+  },10000);
+}
+setInterval(hbCheck,30000);
+// Al volver a la pestaña (celular que durmió, cambio de red) comprobar enseguida
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden) setTimeout(hbCheck,500); });
+// Recarga preventiva cada 12 h, solo si nadie está operando una ventana
+setInterval(()=>{
+  if(Date.now()-START>12*3600*1000 && !document.querySelector(".modal.open")) safeReload("mantenimiento periódico");
+},60000);
 
 renderGrid();
 try{
