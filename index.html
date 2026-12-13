@@ -62,6 +62,22 @@ main{padding:16px;max-width:1280px;margin:0 auto}
 .badge.san{color:#b79cf0;border-color:#5b4a8c}
 .btn.san{background:#4b3f73;border-color:#8e6bd6}
 
+/* ---------- panel de la bomba ---------- */
+.pump{display:flex;gap:14px;align-items:center;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-left:6px solid var(--off);border-radius:3px;padding:10px 14px;margin-bottom:14px}
+.pump[hidden]{display:none}
+.pump.ok{border-left-color:var(--ok)}
+.pump.warn{border-left-color:var(--warn);background:#2f2b1f}
+.pump.bad{border-left-color:var(--bad);background:#33221f}
+.pump.off{border-left-color:var(--off)}
+.pump svg{flex:none}
+.pump .ptxt{flex:1;min-width:220px}
+.pump .ptit{font-weight:700;font-size:15px;letter-spacing:.3px}
+.pump .psub{font-family:var(--mono);font-size:12.5px;color:var(--dim);margin-top:3px}
+.pump .pfail{margin:6px 0 0;padding:0;list-style:none;font-size:13.5px}
+.pump .pfail li{padding:1px 0}
+.pump.bad .pfail li{color:#f2a0a0}
+.pump.warn .pfail li{color:#f3d58a}
+
 /* ---------- ventana de detalle ---------- */
 .modal{position:fixed;inset:0;background:rgba(8,11,14,.72);display:none;align-items:flex-start;justify-content:center;overflow:auto;padding:20px 12px;z-index:20}
 .modal.open{display:flex}
@@ -124,6 +140,7 @@ canvas{width:100%;height:230px;background:#161b21;border:1px solid var(--line);b
 </header>
 
 <main>
+  <div class="pump" id="pumpPanel" hidden></div>
   <div class="grid" id="grid"></div>
 </main>
 
@@ -385,6 +402,7 @@ function onMsg(topic,buf,pkt){
     if(topic===CONFIG.BASE+"/sistema/recargar" && !(pkt&&pkt.retain)) safeReload("orden remota");
     return;
   }
+  if(topic.startsWith(CONFIG.BASE+"/bomba/")){ onPumpMsg(topic.slice((CONFIG.BASE+"/bomba/").length),msg); return; }
   if(topic===CFG_TOPIC){
     try{list=JSON.parse(msg)||[];}catch{list=[];}
     listLoaded=true;renderGrid();return;
@@ -414,8 +432,9 @@ function onMsg(topic,buf,pkt){
   schedule();
 }
 let pend=false;
-function schedule(){ if(pend)return; pend=true; setTimeout(()=>{pend=false;renderGrid();updateDetail();},150); }
+function schedule(){ if(pend)return; pend=true; setTimeout(()=>{pend=false;renderGrid();updateDetail();renderPump();},150); }
 setInterval(()=>{renderGrid();updateDetail();},15000); // refresca el estado "sin conexión"
+setInterval(()=>renderPump(),5000);                   // vigila datos viejos de la bomba
 
 /* ---------- lista de tanques ---------- */
 function saveList(){ pub(CFG_TOPIC,JSON.stringify(list),true); }
@@ -543,9 +562,94 @@ $("loginForm").onsubmit=e=>{e.preventDefault();connect($("u").value.trim(),$("p"
 $("outBtn").onclick=()=>{
   sessionStorage.removeItem("cred");
   if(client){client.end(true);client=null;}
-  list=[];data={};renderGrid();
+  list=[];data={};resetPump();renderGrid();
   $("p").value="";$("login").style.display="flex";setConn("","Desconectado");
 };
+
+/* ---------- bomba de glicol (telemetría de la placa de la bomba) ---------- */
+const pump={estado:null,operativa:null,falla:null,rele:null,online:null,last:0,seen:false};
+const PUMP_STALE_MS=20000;   // la placa publica "estado" cada 5 s
+const FALLAS={
+  MODBUS_SIN_ESCLAVOS:"Sin comunicación RS485 con ningún fermentador",
+  PARCIAL_MODBUS_OFFLINE:"Algún fermentador no responde por RS485",
+  RESPALDO_SIN_LATIDO:"El respaldo por MQTT no recibe señal de vida",
+  SIN_ENLACE_MQTT:"La placa de la bomba perdió el enlace MQTT",
+  INICIANDO_CICLO:"Iniciando el ciclo de consultas…"
+};
+function resetPump(){
+  pump.estado=null;pump.operativa=null;pump.falla=null;pump.rele=null;pump.online=null;pump.last=0;pump.seen=false;
+  renderPump();
+}
+function onPumpMsg(f,msg){
+  const v=msg.trim();
+  switch(f){
+    case "estado": try{pump.estado=JSON.parse(v);}catch{return;} pump.last=Date.now(); break;
+    case "operativa": pump.operativa=v.toUpperCase(); break;
+    case "falla": pump.falla=v; break;
+    case "rele": pump.rele=v.toUpperCase(); break;
+    case "online": pump.online=v.toLowerCase(); break;
+    default: return;
+  }
+  pump.seen=true;
+  schedule();
+}
+function pumpIcon(color,spin){
+  return `<svg width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
+    <circle cx="19" cy="19" r="14" fill="#161b21" stroke="${color}" stroke-width="2.5"/>
+    <polygon points="14,12 14,26 27,19" fill="${color}"/>
+    <rect x="3" y="17" width="5" height="4" fill="${color}"/><rect x="30" y="8" width="5" height="4" fill="${color}"/>
+  </svg>`;
+}
+function renderPump(){
+  const el=$("pumpPanel"); if(!el) return;
+  if(!pump.seen){ el.hidden=true; document.title="Cervecería · Control de tanques"; return; }
+  el.hidden=false;
+
+  const e=pump.estado||{};
+  const now=Date.now();
+  const fresh=pump.last>0 && (now-pump.last)<=PUMP_STALE_MS;
+  const brokerDown=!client||!client.connected;
+  const offline=pump.online==="offline";
+  const fallaRaw=(pump.falla!==null?pump.falla:(e.falla!==undefined?e.falla:"OK"));
+  const codes=String(fallaRaw).split("|").map(x=>x.trim()).filter(x=>x&&x!=="OK");
+  let oper=null;
+  if(pump.operativa!==null) oper=(pump.operativa==="SI");
+  else if(typeof e.operativa==="boolean") oper=e.operativa;
+  const onTxt=String(e.bomba||pump.rele||"").toUpperCase();
+
+  let cls,title,color,reasons=[];
+  if(brokerDown){
+    cls="off";title="SIN CONEXIÓN CON EL SERVIDOR";color="#5b6773";
+    reasons.push("Los datos de la bomba pueden estar desactualizados.");
+  }else if(offline){
+    cls="bad";title="BOMBA NO OPERATIVA";color="#ef4f4f";
+    reasons.push("La placa de la bomba está desconectada.");
+  }else if(!fresh){
+    cls="bad";title="BOMBA NO OPERATIVA";color="#ef4f4f";
+    reasons.push("Sin datos recientes de la placa de la bomba"+(pump.last?" (hace "+Math.round((now-pump.last)/1000)+" s).":"."));
+  }else if(oper===false){
+    cls="bad";title="BOMBA NO OPERATIVA";color="#ef4f4f";
+  }else if(codes.length){
+    cls="warn";title=(oper===true?"BOMBA OPERATIVA · CON AVISOS":"BOMBA · CON AVISOS");color="#f0b429";
+  }else{
+    cls="ok";title=(oper===true?"BOMBA OPERATIVA":"BOMBA EN LÍNEA");color="#3ecf6e";
+  }
+  codes.forEach(c=>reasons.push(FALLAS[c]||("Falla: "+c)));
+
+  const estadoBomba=(cls==="off"||offline||!fresh)?"--":(onTxt==="ON"?"ENCENDIDA":(onTxt==="OFF"?"APAGADA":"--"));
+  const bits=["Bomba: "+estadoBomba];
+  if(e.origen) bits.push("Origen: "+e.origen);
+  if(e.tanques_validos!==undefined) bits.push("Tanques válidos: "+e.tanques_validos);
+  if(e.min_on!==undefined&&e.min_off!==undefined) bits.push("Mín. marcha/parada: "+e.min_on+"/"+e.min_off+" s");
+  if(e.uptime_s!==undefined&&fresh) bits.push("Activa hace "+(e.uptime_s>=3600?Math.floor(e.uptime_s/3600)+" h":Math.max(1,Math.round(e.uptime_s/60))+" min"));
+
+  el.className="pump "+cls;
+  el.innerHTML=pumpIcon(estadoBomba==="ENCENDIDA"?"#3ecf6e":color)
+    +`<div class="ptxt"><div class="ptit">${esc(title)}</div><div class="psub">${esc(bits.join(" · "))}</div>`
+    +(reasons.length?`<ul class="pfail">${reasons.map(r=>"<li>"+esc(r)+"</li>").join("")}</ul>`:"")
+    +"</div>";
+  document.title=((cls==="bad"||cls==="warn")?"⚠ ":"")+"Cervecería · Control de tanques";
+}
 
 /* ---------- supervisión de la propia página ---------- */
 let HB_TOPIC="", hbOk=0, hbFails=0, downSince=0;
